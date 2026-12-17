@@ -1,2 +1,60 @@
-# zakura-distroless
-Mirror of zakura-core/zakura with a distroless image build of its release tags
+# zakura distroless packaging
+
+Packaging of a distroless container image of [zakura](https://github.com/zakura-core/zakura)
+release tags. Upstream code is never changed here.
+
+- `upstream/main` and the `v*` tags are an unchanged mirror of upstream
+  (`.github/workflows/mirror.yml`, hourly, fast-forward only; a moved tag fails the job).
+- `main` holds only the packaging:
+  - `Dockerfile.distroless`: takes `zakurad` from upstream's own `docker/Dockerfile`
+    `release` stage at the tag (same toolchain, features, flags and cargo command as the
+    published images) and the hash-pinned zcashd-compat executable prepared by upstream's
+    `scripts/resolve-zcashd-compat-manifest.sh`, on a distroless glibc base
+    (`gcr.io/distroless/cc-debian13`, pinned by digest). No shell, no package manager, no
+    entrypoint script; runs as UID/GID 10001; entrypoint `zakurad`.
+  - `probe/`: `zakura-probe`, a static Go binary (standard library only) for exec probes.
+  - `.github/workflows/build.yml`: on a tag `distroless-v<version>[-r<N>]`, checks that the
+    mirrored `v<version>` equals upstream's, builds, smoke-tests and pushes the image.
+
+## Probe
+
+```
+zakura-probe live  [-rpc 127.0.0.1:8232] [-timeout 10s]
+zakura-probe ready [-rpc 127.0.0.1:8232] [-timeout 5s] [-max-lag 5]
+                   [-peers <dns name>] [-peer-port <port>] [-peer-timeout 3s]
+```
+
+- `live`: `getblockcount` returns a number.
+- `ready`: `getblockchaininfo` has `blocks` and `headers`, and `headers - blocks <= max-lag`.
+  With `-peers`, every IPv4 address of the name is asked for `getblockcount` in parallel
+  (silent peers are ignored) and the node must be within `max-lag` of the best answer.
+- Exit status 0 healthy, 1 unhealthy, 2 usage error; the reason goes to stdout.
+
+Kubernetes example:
+
+```yaml
+livenessProbe:
+  exec: {command: [zakura-probe, live, -rpc, "127.0.0.1:8232", -timeout, 10s]}
+readinessProbe:
+  exec: {command: [zakura-probe, ready, -rpc, "127.0.0.1:8232", -timeout, 5s, -max-lag, "5"]}
+```
+
+## Running
+
+The image has no entrypoint script, so it does not fix volume ownership: give the state
+volume to UID/GID 10001 (for example `securityContext.fsGroup: 10001`), and pass the config
+explicitly: `zakurad -c /etc/zakura/zakura.toml`.
+
+## Releasing a build
+
+```
+git tag -s distroless-v1.10.0 -m "zakura 1.10.0 distroless" main
+git push origin distroless-v1.10.0
+```
+
+A packaging-only change for an already built version gets the next `-r<N>` suffix
+(`distroless-v1.10.0-r2`), since image tags are immutable; `-ci<N>` tags are test builds. An existing image tag is verified (same zakurad bytes) and not pushed again.
+
+## License
+
+The packaging files are MIT OR Apache-2.0, like upstream.

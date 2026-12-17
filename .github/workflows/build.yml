@@ -1,0 +1,184 @@
+# Builds and publishes the distroless image of one upstream release.
+#
+# Trigger: a tag distroless-v<upstream version>[-r<N>|-ci<N>] on this repo's main, for example
+# distroless-v1.10.0 (image tag 1.10.0), distroless-v1.10.0-r2 (image tag 1.10.0-r2, a
+# packaging-only rebuild of the same upstream source) or distroless-v1.10.0-ci1 (image tag
+# 1.10.0-ci1, a test build). The upstream tag v<version> must be mirrored here and point to the
+# same commit as upstream.
+#
+# Image tags are immutable: when the image tag already exists, the job pulls it, checks that its
+# zakurad is byte-identical to the one just built, and skips the push.
+#
+# Repo secrets (never variables: public logs): AWS_ROLE_ARN (push role, trusted on this repo's
+# distroless-v* tags only), AWS_REGION, ECR_REPOSITORY.
+name: build
+
+on:
+  push:
+    tags:
+      - "distroless-v*"
+
+permissions: {}
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out packaging
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: packaging
+
+      - name: Resolve versions
+        id: v
+        run: |
+          set -euo pipefail
+          ref="${GITHUB_REF_NAME#distroless-v}"
+          version="$ref"
+          if [[ "$ref" =~ ^(.+)-(r|ci)[0-9]+$ ]]; then version="${BASH_REMATCH[1]}"; fi
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "unexpected tag $GITHUB_REF_NAME" >&2; exit 1
+          fi
+          {
+            echo "version=$version"
+            echo "upstream_tag=v$version"
+            echo "image_tag=$ref"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out upstream source at the tag
+        env:
+          UPSTREAM_TAG: ${{ steps.v.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          upstream="$(git ls-remote https://github.com/zakura-core/zakura.git "refs/tags/${UPSTREAM_TAG}^{}" | cut -f1)"
+          if [ -z "$upstream" ]; then
+            upstream="$(git ls-remote https://github.com/zakura-core/zakura.git "refs/tags/${UPSTREAM_TAG}" | cut -f1)"
+          fi
+          mirrored="$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${UPSTREAM_TAG}^{}" | cut -f1)"
+          if [ -z "$mirrored" ]; then
+            mirrored="$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${UPSTREAM_TAG}" | cut -f1)"
+          fi
+          echo "upstream ${UPSTREAM_TAG}: ${upstream:-missing}; mirrored: ${mirrored:-missing}"
+          if [ -z "$upstream" ] || [ "$upstream" != "$mirrored" ]; then
+            echo "upstream and mirrored ${UPSTREAM_TAG} differ or are missing" >&2; exit 1
+          fi
+          git clone --quiet --depth 1 --branch "$UPSTREAM_TAG" https://github.com/zakura-core/zakura.git src
+          test "$(git -C src rev-parse HEAD)" = "$upstream"
+          echo "SHORT_SHA=$(git -C src rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
+
+      - name: Free disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Prepare the zcashd-compat build context
+        run: |
+          set -euo pipefail
+          ./src/scripts/resolve-zcashd-compat-manifest.sh \
+            --prepare-build-context "${RUNNER_TEMP}/zcashd-compat-context" \
+            --platform linux/amd64
+
+      - name: Build zakurad (upstream release stage)
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker buildx build --platform linux/amd64 \
+            --target release --file src/docker/Dockerfile \
+            --build-arg FEATURES=default-release-binaries \
+            --build-arg "SHORT_SHA=${SHORT_SHA}" \
+            --build-arg "IMAGE_VERSION=${VERSION}" \
+            --tag "zakura-release:${VERSION}" --load src
+
+      - name: Build the distroless image
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker buildx build --platform linux/amd64 \
+            --file packaging/Dockerfile.distroless \
+            --build-context "upstream_release=docker-image://zakura-release:${VERSION}" \
+            --build-context "zcashd_compat=${RUNNER_TEMP}/zcashd-compat-context" \
+            --build-arg "SHORT_SHA=${SHORT_SHA}" \
+            --build-arg "IMAGE_VERSION=${VERSION}" \
+            --tag "zakura-distroless:local" --load packaging
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          docker run --rm zakura-distroless:local --version
+          test "$(docker inspect -f '{{.Config.User}}' zakura-distroless:local)" = "10001:10001"
+          docker run --rm --entrypoint /usr/local/bin/zcashd zakura-distroless:local --version | head -1
+          rc=0; docker run --rm --entrypoint /usr/local/bin/zakura-probe zakura-distroless:local \
+            live -rpc 127.0.0.1:1 -timeout 1s || rc=$?
+          test "$rc" = 1
+          if docker run --rm --entrypoint /bin/sh zakura-distroless:local -c true 2>/dev/null; then
+            echo "image has a shell" >&2; exit 1
+          fi
+
+      - name: Compare zakurad with the upstream image
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          get() { id="$(docker create "$1")"; docker cp "$id:/usr/local/bin/zakurad" "$2"; docker rm "$id" >/dev/null; }
+          get zakura-distroless:local "${RUNNER_TEMP}/zakurad.built"
+          built="$(sha256sum "${RUNNER_TEMP}/zakurad.built" | cut -d' ' -f1)"
+          echo "BUILT_ZAKURAD_SHA256=${built}" >> "$GITHUB_ENV"
+          echo "zakurad built: ${built}"
+          if docker pull --quiet --platform linux/amd64 "zakuracore/zakura:zcashd-compat-${VERSION}" >/dev/null 2>&1; then
+            get "zakuracore/zakura:zcashd-compat-${VERSION}" "${RUNNER_TEMP}/zakurad.upstream"
+            upstream="$(sha256sum "${RUNNER_TEMP}/zakurad.upstream" | cut -d' ' -f1)"
+            echo "zakurad upstream image: ${upstream}"
+            if [ "$built" = "$upstream" ]; then verdict="identical to"; else verdict="DIFFERENT from"; fi
+          else
+            verdict="not compared with (no upstream image)"
+          fi
+          echo "zakurad ${verdict} upstream zcashd-compat-${VERSION}"
+          echo "zakurad sha256 ${built}: ${verdict} upstream zcashd-compat-${VERSION}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: AWS credentials
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Push
+        env:
+          IMAGE_TAG: ${{ steps.v.outputs.image_tag }}
+          ECR_REPOSITORY: ${{ secrets.ECR_REPOSITORY }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+        run: |
+          set -euo pipefail
+          account="$(aws sts get-caller-identity --query Account --output text)"
+          echo "::add-mask::$account"
+          registry="${account}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$registry" >/dev/null
+          ref="${registry}/${ECR_REPOSITORY}:${IMAGE_TAG}"
+          if aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids "imageTag=${IMAGE_TAG}" >/dev/null 2>&1; then
+            docker pull --quiet "$ref" >/dev/null
+            id="$(docker create "$ref")"; docker cp "$id:/usr/local/bin/zakurad" "${RUNNER_TEMP}/zakurad.published"; docker rm "$id" >/dev/null
+            published="$(sha256sum "${RUNNER_TEMP}/zakurad.published" | cut -d' ' -f1)"
+            if [ "$published" != "$BUILT_ZAKURAD_SHA256" ]; then
+              echo "${IMAGE_TAG} exists with a different zakurad (${published})" >&2; exit 1
+            fi
+            echo "${IMAGE_TAG} already published with the same zakurad; push skipped"
+          else
+            docker tag zakura-distroless:local "$ref"
+            docker push --quiet "$ref" >/dev/null
+          fi
+          digest="$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
+            --image-ids "imageTag=${IMAGE_TAG}" --query 'imageDetails[0].imageDigest' --output text)"
+          echo "pushed ${ECR_REPOSITORY}:${IMAGE_TAG}@${digest}"
+          echo "### ${ECR_REPOSITORY}:${IMAGE_TAG}@${digest}" >> "$GITHUB_STEP_SUMMARY"
