@@ -47,6 +47,11 @@ explicitly: `zakurad -c /etc/zakura/zakura.toml`.
 
 ## Releasing a build
 
+The mirror tags each new stable upstream release by itself: when GitHub's latest
+release of zakura-core/zakura (no pre-release, no draft) is newer than every
+`distroless-v*` build, it pushes `distroless-v<version>` on `main`, which starts
+`build.yml`. Older releases are never tagged automatically. By hand:
+
 ```
 git tag -s distroless-v1.10.0 -m "zakura 1.10.0 distroless" main
 git push origin distroless-v1.10.0
