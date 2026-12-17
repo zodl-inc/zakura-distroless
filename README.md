@@ -4,7 +4,7 @@ Packaging of a distroless container image of [zakura](https://github.com/zakura-
 release tags. Upstream code is never changed here.
 
 - `upstream/main` and the `v*` tags are an unchanged mirror of upstream
-  (`.github/workflows/mirror.yml`, hourly, fast-forward only; a moved tag fails the job).
+  (`.github/workflows/mirror.yml`, hourly, fast-forward only; a moved tag fails the job; pushes with a write deploy key, secret `MIRROR_DEPLOY_KEY`, because GitHub refuses GITHUB_TOKEN pushes of workflow files).
 - `main` holds only the packaging:
   - `Dockerfile.distroless`: takes `zakurad` from upstream's own `docker/Dockerfile`
     `release` stage at the tag (same toolchain, features, flags and cargo command as the
