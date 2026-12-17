@@ -1,0 +1,84 @@
+# syntax=docker/dockerfile:1
+#
+# Distroless image of an upstream zakura release tag.
+#
+# zakurad is not rebuilt here: it comes from upstream's own docker/Dockerfile `release` stage
+# at the tag (same Rust toolchain, Cargo features, RUSTFLAGS, mounts and cargo command as the
+# published images), passed in as the named build context `upstream_release`. The zcashd-compat
+# executable is the one upstream bundles: the build context `zcashd_compat` is prepared by
+# upstream's scripts/resolve-zcashd-compat-manifest.sh, which downloads the executable named in
+# crates/zakurad/zcashd-compat-manifest.json and checks its SHA-256.
+#
+# Only the runtime differs from upstream's `runtime-zcashd-compat`: a distroless glibc base (no
+# shell, no package manager, no curl, no entrypoint script) running as UID/GID 10001, plus a
+# static probe binary for exec probes (probe/).
+#
+# Build (what .github/workflows/build.yml runs):
+#   docker buildx build --platform linux/amd64 --target release --file src/docker/Dockerfile \
+#     --build-arg FEATURES=default-release-binaries --build-arg SHORT_SHA=<12> \
+#     --build-arg IMAGE_VERSION=<x.y.z> --tag zakura-release:<x.y.z> --load src
+#   docker buildx build --platform linux/amd64 --file Dockerfile.distroless \
+#     --build-context upstream_release=docker-image://zakura-release:<x.y.z> \
+#     --build-context zcashd_compat=<prepared dir> \
+#     --build-arg SHORT_SHA=<12> --build-arg IMAGE_VERSION=<x.y.z> .
+
+ARG GO_IMAGE=golang:1.26-trixie@sha256:d4ca7b1da911392371dfaa6475e733b7a6426da36ab8d28ccc7b0899c8191cf9
+# glibc + libgcc_s + libstdc++: zakurad needs all three, zcashd the first two.
+ARG RUNTIME_IMAGE=gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
+
+# Upstream: FEATURES = vars.RUST_PROD_FEATURES || "default-release-binaries"; the published
+# zcashd-compat images carry FEATURES=default-release-binaries.
+ARG FEATURES="default-release-binaries"
+ARG SHORT_SHA
+ARG IMAGE_VERSION
+
+ARG UID=10001
+ARG GID=10001
+ARG HOME="/home/zebra"
+
+# --- binaries: checked once in a stage that still has a shell --------------------------------
+# upstream_release is a Debian (rust:<version>-trixie) image with zakurad in /usr/local/bin.
+FROM upstream_release AS binaries
+COPY --link --from=zcashd_compat /bin/zcashd /usr/local/bin/zcashd
+RUN test -x /usr/local/bin/zakurad && /usr/local/bin/zakurad --version && \
+    test -x /usr/local/bin/zcashd && /usr/local/bin/zcashd --version
+
+# --- probe -----------------------------------------------------------------------------------
+FROM ${GO_IMAGE} AS probe
+ARG UID
+ARG GID
+WORKDIR /src
+COPY --link probe/ ./
+RUN test -z "$(gofmt -l .)" && \
+    go vet ./... && \
+    go test -count=1 ./... && \
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/zakura-probe . && \
+    mkdir -p /out/home && chown "${UID}:${GID}" /out/home
+
+# --- runtime ---------------------------------------------------------------------------------
+FROM ${RUNTIME_IMAGE} AS runtime
+
+ARG FEATURES
+ARG IMAGE_VERSION
+ARG SHORT_SHA
+ARG UID
+ARG GID
+ARG HOME
+
+ENV FEATURES=${FEATURES}
+ENV HOME=${HOME}
+
+LABEL org.opencontainers.image.title="zakura (distroless)" \
+      org.opencontainers.image.version="${IMAGE_VERSION}" \
+      org.opencontainers.image.revision="${SHORT_SHA}" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0"
+
+COPY --link --from=binaries /usr/local/bin/zakurad /usr/local/bin/zakurad
+COPY --link --from=binaries /usr/local/bin/zcashd /usr/local/bin/zcashd
+COPY --link --from=probe /out/zakura-probe /usr/local/bin/zakura-probe
+COPY --link --from=probe --chown=${UID}:${GID} /out/home ${HOME}
+
+WORKDIR ${HOME}
+USER ${UID}:${GID}
+
+ENTRYPOINT ["/usr/local/bin/zakurad"]

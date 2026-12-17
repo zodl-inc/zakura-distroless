@@ -1,0 +1,51 @@
+# Mirrors upstream zakura-core/zakura into this repo: upstream main as branch upstream/main and
+# every upstream tag v*. Fast-forward only and never moves an existing tag: if upstream rewrites
+# history or re-points a tag, the push is rejected and this job fails instead of following it.
+#
+# Pushes made with GITHUB_TOKEN start no workflows, so upstream's own workflows (present on the
+# mirrored refs) do not run here because of the mirror.
+name: mirror
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch upstream
+        run: |
+          set -euo pipefail
+          git init -q mirror
+          cd mirror
+          git remote add upstream https://github.com/zakura-core/zakura.git
+          git fetch --quiet --no-tags upstream \
+            '+refs/heads/main:refs/remotes/upstream/main' \
+            '+refs/tags/v*:refs/tags/v*'
+          echo "upstream main: $(git rev-parse refs/remotes/upstream/main)"
+          echo "upstream v* tags: $(git tag -l 'v*' | wc -l)"
+
+      - name: Push to this repo
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd mirror
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          origin="https://github.com/${GITHUB_REPOSITORY}.git"
+          # No --force: a non-fast-forward main or a moved tag is rejected.
+          git -c http.extraheader="$auth" push --porcelain "$origin" \
+            'refs/remotes/upstream/main:refs/heads/upstream/main' \
+            'refs/tags/v*:refs/tags/v*'
