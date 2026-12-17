@@ -2,8 +2,12 @@
 # every upstream tag v*. Fast-forward only and never moves an existing tag: if upstream rewrites
 # history or re-points a tag, the push is rejected and this job fails instead of following it.
 #
-# Pushes made with GITHUB_TOKEN start no workflows, so upstream's own workflows (present on the
-# mirrored refs) do not run here because of the mirror.
+# The push uses a write deploy key (secret MIRROR_DEPLOY_KEY): GitHub refuses GITHUB_TOKEN pushes
+# of commits that change .github/workflows/*, and upstream history does. Pushes with a deploy key
+# start workflows like any push: upstream's workflows filter on branches upstream/main does not
+# match, and a push of more than three tags at once starts none; a single new upstream tag can
+# start upstream's tag workflow, which this repo's Actions policy stops at its first non-allowed
+# action.
 name: mirror
 
 on:
@@ -22,7 +26,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
-      contents: write
+      contents: read
     steps:
       - name: Fetch upstream
         run: |
@@ -38,14 +42,20 @@ jobs:
 
       - name: Push to this repo
         env:
-          GH_TOKEN: ${{ github.token }}
+          DEPLOY_KEY: ${{ secrets.MIRROR_DEPLOY_KEY }}
         run: |
           set -euo pipefail
           cd mirror
-          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-          echo "::add-mask::$auth"
-          origin="https://github.com/${GITHUB_REPOSITORY}.git"
+          key="${RUNNER_TEMP}/mirror_key"
+          hosts="${RUNNER_TEMP}/known_hosts"
+          (umask 077 && printf '%s\n' "$DEPLOY_KEY" > "$key")
+          # GitHub's published SSH host key.
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$hosts -o StrictHostKeyChecking=yes"
           # No --force: a non-fast-forward main or a moved tag is rejected.
-          git -c http.extraheader="$auth" push --porcelain "$origin" \
+          rc=0
+          git push --porcelain "git@github.com:${GITHUB_REPOSITORY}.git" \
             'refs/remotes/upstream/main:refs/heads/upstream/main' \
-            'refs/tags/v*:refs/tags/v*'
+            'refs/tags/v*:refs/tags/v*' || rc=$?
+          rm -f "$key"
+          exit "$rc"
