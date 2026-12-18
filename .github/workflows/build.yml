@@ -6,8 +6,15 @@
 # 1.10.0-ci1, a test build). The upstream tag v<version> must be mirrored here and point to the
 # same commit as upstream.
 #
-# Image tags are immutable: when the image tag already exists, the job pulls it, checks that its
-# zakurad is byte-identical to the one just built, and skips the push.
+# Architectures: linux/amd64 and linux/arm64, each built on a native runner (job `build`) and pushed
+# as <image tag>-<arch>; job `publish` joins both into one image index <image tag>. Each zakurad
+# must be byte-identical to upstream's published one of the same architecture
+# (zakuracore/zakura:zcashd-compat-<version> for amd64, zakuracore/zakura:<version> for arm64,
+# upstream has no arm64 zcashd-compat image; both carry the same zakurad on amd64), else the job
+# fails. The arm64 image has no zcashd (see Dockerfile.distroless).
+#
+# Image tags are immutable: when a tag already exists, the job checks that it holds the same
+# zakurad (per architecture) and skips that push.
 #
 # Repo secrets (never variables: public logs): AWS_ROLE_ARN (push role, trusted on this repo's
 # distroless-v* tags only), AWS_REGION, ECR_REPOSITORY.
@@ -26,8 +33,18 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 300
+    env:
+      ARCH: ${{ matrix.arch }}
     permissions:
       contents: read
       id-token: write
@@ -84,16 +101,21 @@ jobs:
       - name: Prepare the zcashd-compat build context
         run: |
           set -euo pipefail
-          ./src/scripts/resolve-zcashd-compat-manifest.sh \
-            --prepare-build-context "${RUNNER_TEMP}/zcashd-compat-context" \
-            --platform linux/amd64
+          if [ "$ARCH" = amd64 ]; then
+            ./src/scripts/resolve-zcashd-compat-manifest.sh \
+              --prepare-build-context "${RUNNER_TEMP}/zcashd-compat-context" \
+              --platform linux/amd64
+          else
+            # upstream bundles no zcashd for this architecture; the stage that would read it is unused
+            mkdir -p "${RUNNER_TEMP}/zcashd-compat-context"
+          fi
 
       - name: Build zakurad (upstream release stage)
         env:
           VERSION: ${{ steps.v.outputs.version }}
         run: |
           set -euo pipefail
-          docker buildx build --platform linux/amd64 \
+          docker buildx build --platform "linux/${ARCH}" \
             --target release --file src/docker/Dockerfile \
             --build-arg FEATURES=default-release-binaries \
             --build-arg "SHORT_SHA=${SHORT_SHA}" \
@@ -105,7 +127,7 @@ jobs:
           VERSION: ${{ steps.v.outputs.version }}
         run: |
           set -euo pipefail
-          docker buildx build --platform linux/amd64 \
+          docker buildx build --platform "linux/${ARCH}" \
             --file packaging/Dockerfile.distroless \
             --build-context "upstream_release=docker-image://zakura-release:${VERSION}" \
             --build-context "zcashd_compat=${RUNNER_TEMP}/zcashd-compat-context" \
@@ -118,7 +140,12 @@ jobs:
           set -euo pipefail
           docker run --rm zakura-distroless:local --version
           test "$(docker inspect -f '{{.Config.User}}' zakura-distroless:local)" = "10001:10001"
-          docker run --rm --entrypoint /usr/local/bin/zcashd zakura-distroless:local --version | head -1
+          test "$(docker inspect -f '{{.Architecture}}' zakura-distroless:local)" = "$ARCH"
+          if [ "$ARCH" = amd64 ]; then
+            docker run --rm --entrypoint /usr/local/bin/zcashd zakura-distroless:local --version | head -1
+          elif docker run --rm --entrypoint /usr/local/bin/zcashd zakura-distroless:local --version >/dev/null 2>&1; then
+            echo "unexpected zcashd in the $ARCH image" >&2; exit 1
+          fi
           rc=0; docker run --rm --entrypoint /usr/local/bin/zakura-probe zakura-distroless:local \
             live -rpc 127.0.0.1:1 -timeout 1s || rc=$?
           test "$rc" = 1
@@ -135,17 +162,21 @@ jobs:
           get zakura-distroless:local "${RUNNER_TEMP}/zakurad.built"
           built="$(sha256sum "${RUNNER_TEMP}/zakurad.built" | cut -d' ' -f1)"
           echo "BUILT_ZAKURAD_SHA256=${built}" >> "$GITHUB_ENV"
-          echo "zakurad built: ${built}"
-          if docker pull --quiet --platform linux/amd64 "zakuracore/zakura:zcashd-compat-${VERSION}" >/dev/null 2>&1; then
-            get "zakuracore/zakura:zcashd-compat-${VERSION}" "${RUNNER_TEMP}/zakurad.upstream"
+          echo "zakurad built (${ARCH}): ${built}"
+          # upstream publishes zcashd-compat images for amd64 only; its plain image is multi-arch and
+          # carries the same zakurad
+          if [ "$ARCH" = amd64 ]; then ref="zakuracore/zakura:zcashd-compat-${VERSION}"; else ref="zakuracore/zakura:${VERSION}"; fi
+          if docker pull --quiet --platform "linux/${ARCH}" "$ref" >/dev/null 2>&1; then
+            get "$ref" "${RUNNER_TEMP}/zakurad.upstream"
             upstream="$(sha256sum "${RUNNER_TEMP}/zakurad.upstream" | cut -d' ' -f1)"
             echo "zakurad upstream image: ${upstream}"
             if [ "$built" = "$upstream" ]; then verdict="identical to"; else verdict="DIFFERENT from"; fi
           else
             verdict="not compared with (no upstream image)"
           fi
-          echo "zakurad ${verdict} upstream zcashd-compat-${VERSION}"
-          echo "zakurad sha256 ${built}: ${verdict} upstream zcashd-compat-${VERSION}" >> "$GITHUB_STEP_SUMMARY"
+          echo "zakurad (${ARCH}) ${verdict} upstream ${ref#zakuracore/zakura:}"
+          echo "zakurad ${ARCH} sha256 ${built}: ${verdict} upstream ${ref#zakuracore/zakura:} linux/${ARCH}" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$verdict" = "DIFFERENT from" ]; then exit 1; fi
 
       - name: AWS credentials
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
@@ -165,20 +196,73 @@ jobs:
           echo "::add-mask::$account"
           registry="${account}.dkr.ecr.${AWS_REGION}.amazonaws.com"
           aws ecr get-login-password | docker login --username AWS --password-stdin "$registry" >/dev/null
-          ref="${registry}/${ECR_REPOSITORY}:${IMAGE_TAG}"
-          if aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids "imageTag=${IMAGE_TAG}" >/dev/null 2>&1; then
+          tag="${IMAGE_TAG}-${ARCH}"
+          ref="${registry}/${ECR_REPOSITORY}:${tag}"
+          if aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids "imageTag=${tag}" >/dev/null 2>&1; then
             docker pull --quiet "$ref" >/dev/null
             id="$(docker create "$ref")"; docker cp "$id:/usr/local/bin/zakurad" "${RUNNER_TEMP}/zakurad.published"; docker rm "$id" >/dev/null
             published="$(sha256sum "${RUNNER_TEMP}/zakurad.published" | cut -d' ' -f1)"
             if [ "$published" != "$BUILT_ZAKURAD_SHA256" ]; then
-              echo "${IMAGE_TAG} exists with a different zakurad (${published})" >&2; exit 1
+              echo "${tag} exists with a different zakurad (${published})" >&2; exit 1
             fi
-            echo "${IMAGE_TAG} already published with the same zakurad; push skipped"
+            echo "${tag} already published with the same zakurad; push skipped"
           else
             docker tag zakura-distroless:local "$ref"
             docker push --quiet "$ref" >/dev/null
           fi
           digest="$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
-            --image-ids "imageTag=${IMAGE_TAG}" --query 'imageDetails[0].imageDigest' --output text)"
-          echo "pushed ${ECR_REPOSITORY}:${IMAGE_TAG}@${digest}"
-          echo "### ${ECR_REPOSITORY}:${IMAGE_TAG}@${digest}" >> "$GITHUB_STEP_SUMMARY"
+            --image-ids "imageTag=${tag}" --query 'imageDetails[0].imageDigest' --output text)"
+          echo "pushed ${ECR_REPOSITORY}:${tag}@${digest}"
+          echo "### ${ECR_REPOSITORY}:${tag}@${digest}" >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+    steps:
+      - name: Image tag
+        id: v
+        run: echo "image_tag=${GITHUB_REF_NAME#distroless-v}" >> "$GITHUB_OUTPUT"
+
+      - name: AWS credentials
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Image index
+        env:
+          IMAGE_TAG: ${{ steps.v.outputs.image_tag }}
+          ECR_REPOSITORY: ${{ secrets.ECR_REPOSITORY }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+        run: |
+          set -euo pipefail
+          account="$(aws sts get-caller-identity --query Account --output text)"
+          echo "::add-mask::$account"
+          registry="${account}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$registry" >/dev/null
+          image="${registry}/${ECR_REPOSITORY}"
+          digest_of() {
+            aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids "imageTag=$1" \
+              --query 'imageDetails[0].imageDigest' --output text
+          }
+          amd64="$(digest_of "${IMAGE_TAG}-amd64")"; arm64="$(digest_of "${IMAGE_TAG}-arm64")"
+          # the index must list exactly these two images, as linux/amd64 and linux/arm64
+          check() {
+            docker buildx imagetools inspect --raw "${image}:${IMAGE_TAG}" | jq -e --arg a "$amd64" --arg b "$arm64" '
+              [.manifests[] | select(.platform.os == "linux") | "\(.platform.architecture)=\(.digest)"] | sort
+              == (["amd64=" + $a, "arm64=" + $b] | sort)' >/dev/null
+          }
+          if aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids "imageTag=${IMAGE_TAG}" >/dev/null 2>&1; then
+            check || { echo "${IMAGE_TAG} exists and is not the index of ${IMAGE_TAG}-amd64 + ${IMAGE_TAG}-arm64" >&2; exit 1; }
+            echo "${IMAGE_TAG} already published as this index; push skipped"
+          else
+            docker buildx imagetools create --tag "${image}:${IMAGE_TAG}" "${image}@${amd64}" "${image}@${arm64}"
+            check
+          fi
+          digest="$(digest_of "${IMAGE_TAG}")"
+          echo "pushed ${ECR_REPOSITORY}:${IMAGE_TAG}@${digest} (linux/amd64 + linux/arm64)"
+          echo "### ${ECR_REPOSITORY}:${IMAGE_TAG}@${digest} (linux/amd64 + linux/arm64)" >> "$GITHUB_STEP_SUMMARY"
