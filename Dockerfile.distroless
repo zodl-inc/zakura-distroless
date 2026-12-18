@@ -13,13 +13,19 @@
 # shell, no package manager, no curl, no entrypoint script) running as UID/GID 10001, plus a
 # static probe binary for exec probes (probe/).
 #
-# Build (what .github/workflows/build.yml runs):
-#   docker buildx build --platform linux/amd64 --target release --file src/docker/Dockerfile \
+# Architectures: linux/amd64 and linux/arm64, one build per architecture on a native runner,
+# joined into one image index. Upstream bundles zcashd for x86_64 only (the zcashd-compat manifest
+# has no other target), so the arm64 image carries zakurad without zcashd. zakurad only runs zcashd
+# when `zcashd_compat.manage_zcashd = true`; with the default `false` zcashd-compat mode does not use
+# the executable.
+#
+# Build (what .github/workflows/build.yml runs, per architecture <arch> = amd64 | arm64):
+#   docker buildx build --platform linux/<arch> --target release --file src/docker/Dockerfile \
 #     --build-arg FEATURES=default-release-binaries --build-arg SHORT_SHA=<12> \
 #     --build-arg IMAGE_VERSION=<x.y.z> --tag zakura-release:<x.y.z> --load src
-#   docker buildx build --platform linux/amd64 --file Dockerfile.distroless \
+#   docker buildx build --platform linux/<arch> --file Dockerfile.distroless \
 #     --build-context upstream_release=docker-image://zakura-release:<x.y.z> \
-#     --build-context zcashd_compat=<prepared dir> \
+#     --build-context zcashd_compat=<prepared dir; an empty dir on arm64> \
 #     --build-arg SHORT_SHA=<12> --build-arg IMAGE_VERSION=<x.y.z> .
 
 ARG GO_IMAGE=golang:1.26-trixie@sha256:d4ca7b1da911392371dfaa6475e733b7a6426da36ab8d28ccc7b0899c8191cf9
@@ -32,16 +38,28 @@ ARG FEATURES="default-release-binaries"
 ARG SHORT_SHA
 ARG IMAGE_VERSION
 
+# Set by BuildKit from --platform (amd64 | arm64); selects the binaries stage.
+ARG TARGETARCH
+
 ARG UID=10001
 ARG GID=10001
 ARG HOME="/home/zebra"
 
 # --- binaries: checked once in a stage that still has a shell --------------------------------
 # upstream_release is a Debian (rust:<version>-trixie) image with zakurad in /usr/local/bin.
-FROM upstream_release AS binaries
+# Everything that goes into the runtime's /usr/local/bin is collected in /out/bin.
+FROM upstream_release AS binaries-amd64
 COPY --link --from=zcashd_compat /bin/zcashd /usr/local/bin/zcashd
 RUN test -x /usr/local/bin/zakurad && /usr/local/bin/zakurad --version && \
-    test -x /usr/local/bin/zcashd && /usr/local/bin/zcashd --version
+    test -x /usr/local/bin/zcashd && /usr/local/bin/zcashd --version && \
+    mkdir -p /out/bin && cp -p /usr/local/bin/zakurad /usr/local/bin/zcashd /out/bin/
+
+# No upstream zcashd for arm64 (see the header).
+FROM upstream_release AS binaries-arm64
+RUN test -x /usr/local/bin/zakurad && /usr/local/bin/zakurad --version && \
+    mkdir -p /out/bin && cp -p /usr/local/bin/zakurad /out/bin/
+
+FROM binaries-${TARGETARCH} AS binaries
 
 # --- probe -----------------------------------------------------------------------------------
 FROM ${GO_IMAGE} AS probe
@@ -73,8 +91,7 @@ LABEL org.opencontainers.image.title="zakura (distroless)" \
       org.opencontainers.image.revision="${SHORT_SHA}" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0"
 
-COPY --link --from=binaries /usr/local/bin/zakurad /usr/local/bin/zakurad
-COPY --link --from=binaries /usr/local/bin/zcashd /usr/local/bin/zcashd
+COPY --link --from=binaries /out/bin/ /usr/local/bin/
 COPY --link --from=probe /out/zakura-probe /usr/local/bin/zakura-probe
 COPY --link --from=probe --chown=${UID}:${GID} /out/home ${HOME}
 

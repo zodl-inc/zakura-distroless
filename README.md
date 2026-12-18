@@ -16,6 +16,16 @@ release tags. Upstream code is never changed here.
   - `.github/workflows/build.yml`: on a tag `distroless-v<version>[-r<N>]`, checks that the
     mirrored `v<version>` equals upstream's, builds, smoke-tests and pushes the image.
 
+## Architectures
+
+One image index per tag with `linux/amd64` and `linux/arm64`, each built on a native runner
+(the per-architecture images are also tagged `<tag>-amd64` / `<tag>-arm64`). Each `zakurad`
+must be byte-identical to upstream's published binary of the same architecture
+(`zakuracore/zakura:zcashd-compat-<version>` on amd64, `zakuracore/zakura:<version>` on arm64,
+since upstream has no arm64 zcashd-compat image), or the build fails. Upstream bundles
+`zcashd` for x86_64 only, so the arm64 image has no `zcashd`: zcashd-compat mode works there
+as long as zakurad does not manage zcashd (`zcashd_compat.manage_zcashd = false`, the default).
+
 ## Probe
 
 ```
