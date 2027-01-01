@@ -49,6 +49,22 @@ readinessProbe:
   exec: {command: [zakura-probe, ready, -rpc, "127.0.0.1:8232", -timeout, 5s, -max-lag, "5"]}
 ```
 
+## Health sidecar
+
+`health/` is `zakura-health`, a small Rust server with the same checks over HTTP, for an unmodified
+zakura image that has no probe in it. It is one static binary on `gcr.io/distroless/static-debian13`.
+
+- `GET /live`: `getblockcount` returns a number.
+- `GET /ready`: `headers - blocks <= --max-lag` and, with `--peers <dns name>`, the node is within
+  `--max-lag` of the best sibling. Siblings that do not answer are ignored.
+
+Both return 200 or 503, with the reason in the body. Run it in the same pod, and put the `httpGet`
+probes on the **zakura** container, with the port of the sidecar: Kubernetes restarts the container
+that owns the failing probe.
+
+`docker buildx build --tag zakura-health:local health` also runs the format check, clippy and the
+unit tests; `health/smoke-test.sh zakura-health:local` checks the image.
+
 ## Running
 
 The image has no entrypoint script, so it does not fix volume ownership: give the state
