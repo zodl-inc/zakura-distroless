@@ -64,6 +64,7 @@ that owns the failing probe.
 
 `docker buildx build --tag zakura-health:local health` also runs the format check, clippy and the
 unit tests; `health/smoke-test.sh zakura-health:local` checks the image.
+A tag `health-v<version>` on `main` publishes it (`.github/workflows/health.yml`).
 
 ## Running
 
